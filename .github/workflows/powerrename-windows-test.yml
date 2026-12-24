@@ -33,6 +33,9 @@ jobs:
             nuget restore "$c\packages.config" -PackagesDirectory packages -ConfigFile nuget.config -NonInteractive
             if ($LASTEXITCODE) { throw "Restore failed: $c" }
           }
+          # Used by SettingsAPI.
+          nuget install Microsoft.Windows.ImplementationLibrary -Version 1.0.260126.7 -OutputDirectory packages -ConfigFile nuget.config -NonInteractive
+          if ($LASTEXITCODE) { throw 'WIL restore failed' }
           $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
           git -C $env:VCPKG_ROOT cat-file -e "$baseline^{commit}" 2>$null
           if ($LASTEXITCODE) { git -C $env:VCPKG_ROOT fetch --quiet origin $baseline }
@@ -47,7 +50,7 @@ jobs:
             msbuild $p /m /v:minimal /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$pwd\" /p:SkipCppCodeAnalysis=true /p:RunCodeAnalysis=false /p:SpectreMitigation=false /p:SkipLongPathsCheck=true 2>&1 |
               Tee-Object -FilePath build.log -Append
             if ($LASTEXITCODE) {
-              Select-String -Path build.log -Pattern '(error \w+\d+\s*:.*)' | ForEach-Object { $_.Line.Trim() } |
+              Select-String -Path build.log -Pattern '\berror\b.*:' | ForEach-Object { $_.Line.Trim() } |
                 Select-Object -Unique -First 8 | ForEach-Object { "::error::$_" }
               exit 1
             }

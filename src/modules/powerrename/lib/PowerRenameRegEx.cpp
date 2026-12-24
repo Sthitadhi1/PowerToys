@@ -448,130 +448,84 @@ HRESULT CPowerRenameRegEx::Replace(_In_ PCWSTR source, _Outptr_ PWSTR* result, u
     try
     {
         // TODO: creating the regex could be costly.  May want to cache this.
-        wchar_t newReplaceTerm[MAX_PATH] = { 0 };
-        bool fileTimeErrorOccurred = false;
-        bool metadataErrorOccurred = false;
-        bool appliedTemplateTransform = false;
+        const std::wstring replaceTemplate = m_replaceTerm ? m_replaceTerm : L"";
 
-        std::wstring replaceTemplate;
-        if (m_replaceTerm)
-        {
-            replaceTemplate = m_replaceTerm;
-        }
+        // Expands the file time and metadata patterns in a section of the replace template.
+        const auto expandPatterns = [this](std::wstring section) {
+            // Every pattern starts with '$', so there is nothing to expand without one.
+            if (section.find(L'$') == std::wstring::npos)
+            {
+                return section;
+            }
 
-        if (m_useFileTime)
-        {
-            if (FAILED(GetDatedFileName(newReplaceTerm, ARRAYSIZE(newReplaceTerm), replaceTemplate.c_str(), m_fileTime)))
+            wchar_t expanded[MAX_PATH] = { 0 };
+            if (m_useFileTime && SUCCEEDED(GetDatedFileName(expanded, ARRAYSIZE(expanded), section.c_str(), m_fileTime)))
             {
-                fileTimeErrorOccurred = true;
+                section.assign(expanded);
             }
-            else
-            {
-                replaceTemplate.assign(newReplaceTerm);
-                appliedTemplateTransform = true;
-            }
-        }
 
-        if (m_useMetadata)
-        {
-            if (FAILED(GetMetadataFileName(newReplaceTerm, ARRAYSIZE(newReplaceTerm), replaceTemplate.c_str(), m_metadataPatterns)))
+            if (m_useMetadata && SUCCEEDED(GetMetadataFileName(expanded, ARRAYSIZE(expanded), section.c_str(), m_metadataPatterns)))
             {
-                metadataErrorOccurred = true;
+                section.assign(expanded);
             }
-            else
-            {
-                replaceTemplate.assign(newReplaceTerm);
-                appliedTemplateTransform = true;
-            }
-        }
+
+            return section;
+        };
 
         std::wstring sourceToUse = normalizedSource;
         sourceToUse.reserve(MAX_PATH);
 
         std::wstring searchTerm(m_searchTerm);
         std::wstring replaceTerm;
-        if (appliedTemplateTransform)
-        {
-            replaceTerm = replaceTemplate;
-        }
-        else if (m_replaceTerm)
-        {
-            replaceTerm = m_replaceTerm;
-        }
 
         static const std::wregex zeroGroupRegex(L"(([^\\$]|^)(\\$\\$)*)\\$[0]");
         static const std::wregex otherGroupsRegex(L"(([^\\$]|^)(\\$\\$)*)\\$([1-9])");
 
         if ((m_flags & EnumerateItems) || (m_flags & RandomizeItems))
         {
-            int ei = 0; // Enumerators index
-            int ri = 0; // Randomizer index
+            // The enumerator and randomizer offsets refer to the replace template before its patterns are
+            // expanded, and expanding a pattern can change its length. So, expand the text between the
+            // insertion points section by section, instead of inserting into the already expanded text.
+            size_t templatePos = 0;
+            const auto appendTemplateUpTo = [&](const size_t end) {
+                replaceTerm += expandPatterns(replaceTemplate.substr(templatePos, end - templatePos));
+                templatePos = end;
+            };
+
+            size_t ei = 0; // Enumerators index
+            size_t ri = 0; // Randomizer index
             std::array<wchar_t, MAX_PATH> buffer;
-            int32_t offset = 0;
 
-            if ((m_flags & EnumerateItems) && (m_flags & RandomizeItems))
+            // An enumerator and a randomizer never share an offset, see _OnEnumerateOrRandomizeItemsChanged.
+            while (ei < m_enumerators.size() || ri < m_randomizer.size())
             {
-                // Both flags are on, we need to merge which ones should be applied.
-                while ((ei < m_enumerators.size()) && (ri < m_randomizer.size()))
+                const bool enumeratorIsNext =
+                    ri == m_randomizer.size() ||
+                    (ei < m_enumerators.size() && m_enumerators[ei].replaceStrSpan.offset < m_randomizer[ri].options.replaceStrSpan.offset);
+
+                if (enumeratorIsNext)
                 {
                     const auto& e = m_enumerators[ei];
-                    const auto& r = m_randomizer[ri];
-                    if (e.replaceStrSpan.offset < r.options.replaceStrSpan.offset)
-                    {
-                        // if the enumerator is next in line, apply it.
-                        const auto replacementLength = static_cast<int32_t>(e.printTo(buffer.data(), buffer.size(), enumIndex));
-                        replaceTerm.insert(e.replaceStrSpan.offset + offset + m_replaceWithEnumeratorOffsets[ei], buffer.data());
-                        offset += replacementLength;
-
-                        ei++;
-                    }
-                    else
-                    {
-                        // if the randomizer is next in line, apply it.
-                        std::string randomValue = r.randomize();
-                        std::wstring wRandomValue(randomValue.begin(), randomValue.end());
-                        replaceTerm.insert(r.options.replaceStrSpan.offset + offset + m_replaceWithRandomizerOffsets[ri], wRandomValue);
-                        offset += static_cast<int32_t>(wRandomValue.length());
-
-                        if (e.replaceStrSpan.offset == r.options.replaceStrSpan.offset)
-                        {
-                            // In theory, this shouldn't happen here as we were guarding against it when filling the randomizer and enumerator structures, but it's still here as a fail safe.
-                            // Every randomizer will also be a valid enumerator according to the definition of enumerators, which allow any string to mean the default enumerator, so it should be interpreted that the user wanted a randomizer if both were found at the same offset of the replace string.
-                            ei++;
-                        }
-
-                        ri++;
-                    }
-                }
-            }
-
-            if (m_flags & EnumerateItems)
-            {
-                // Replace all remaining enumerators
-                while (ei < m_enumerators.size())
-                {
-                    const auto& e = m_enumerators[ei];
-                    const auto replacementLength = static_cast<int32_t>(e.printTo(buffer.data(), buffer.size(), enumIndex));
-                    replaceTerm.insert(e.replaceStrSpan.offset + offset + m_replaceWithEnumeratorOffsets[ei], buffer.data());
-                    offset += replacementLength;
-
+                    appendTemplateUpTo(e.replaceStrSpan.offset + m_replaceWithEnumeratorOffsets[ei]);
+                    e.printTo(buffer.data(), buffer.size(), enumIndex);
+                    replaceTerm += buffer.data();
                     ei++;
                 }
-            }
-            if (m_flags & RandomizeItems)
-            {
-                // Replace all remaining randomizer instances
-                while (ri < m_randomizer.size())
+                else
                 {
                     const auto& r = m_randomizer[ri];
-                    std::string randomValue = r.randomize();
-                    std::wstring wRandomValue(randomValue.begin(), randomValue.end());
-                    replaceTerm.insert(r.options.replaceStrSpan.offset + offset + m_replaceWithRandomizerOffsets[ri], wRandomValue);
-                    offset += static_cast<int32_t>(wRandomValue.length());
-
+                    appendTemplateUpTo(r.options.replaceStrSpan.offset + m_replaceWithRandomizerOffsets[ri]);
+                    const std::string randomValue = r.randomize();
+                    replaceTerm.append(randomValue.begin(), randomValue.end());
                     ri++;
                 }
             }
+
+            appendTemplateUpTo(replaceTemplate.length());
+        }
+        else
+        {
+            replaceTerm = expandPatterns(replaceTemplate);
         }
 
         bool shouldIncrementCounter = false;

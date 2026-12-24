@@ -1,0 +1,73 @@
+# Temporary: builds PowerRenameLib and runs its unit tests with MSVC. Not meant to be merged.
+name: PowerRename Windows test
+
+on:
+  push:
+    branches:
+      - test/powerrename-windows
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: PowerRename unit tests (MSVC x64 Release)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      VCPKG_ROOT: C:\vcpkg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Restore
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $configs = 'src\modules\powerrename\lib', 'src\modules\powerrename\unittests',
+                     'src\common\SettingsAPI', 'src\common\Themes', 'src\common\logger'
+          foreach ($c in $configs) {
+            nuget restore "$c\packages.config" -PackagesDirectory packages -ConfigFile nuget.config -NonInteractive
+            if ($LASTEXITCODE) { throw "Restore failed: $c" }
+          }
+          $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_ROOT cat-file -e "$baseline^{commit}" 2>$null
+          if ($LASTEXITCODE) { git -C $env:VCPKG_ROOT fetch --quiet origin $baseline }
+          exit $LASTEXITCODE
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $projects = 'src\modules\powerrename\lib\PowerRenameLib.vcxproj',
+                      'src\modules\powerrename\unittests\PowerRenameLibUnitTests.vcxproj'
+          foreach ($p in $projects) {
+            msbuild $p /m /v:minimal /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$pwd\" /p:SkipCppCodeAnalysis=true /p:RunCodeAnalysis=false /p:SpectreMitigation=false /p:SkipLongPathsCheck=true 2>&1 |
+              Tee-Object -FilePath build.log -Append
+            if ($LASTEXITCODE) {
+              Select-String -Path build.log -Pattern '(error \w+\d+\s*:.*)' | ForEach-Object { $_.Line.Trim() } |
+                Select-Object -Unique -First 8 | ForEach-Object { "::error::$_" }
+              exit 1
+            }
+          }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $vstest = "$vs\Common7\IDE\CommonExtensions\Microsoft\TestWindow\vstest.console.exe"
+          $dll = Get-ChildItem x64\Release\tests\PowerRename\*UnitTests.dll | Select-Object -First 1
+          & $vstest $dll.FullName /Platform:x64 "/logger:trx;LogFileName=result.trx" /ResultsDirectory:TestResults
+          $code = $LASTEXITCODE
+          [xml]$trx = Get-Content TestResults\result.trx
+          $c = $trx.TestRun.ResultSummary.Counters
+          "::notice::Total $($c.total), passed $($c.passed), failed $($c.failed)"
+          $results = $trx.TestRun.Results.UnitTestResult
+          $new = $results | Where-Object testName -Match 'FileTime|LongerMetadata' | ForEach-Object { "$($_.testName)=$($_.outcome)" }
+          "::notice::New tests: $($new -join ', ')"
+          $results | Where-Object outcome -EQ 'Failed' | Select-Object -First 8 | ForEach-Object {
+            "::error::$($_.testName): $($_.Output.ErrorInfo.Message -replace '\s+', ' ')"
+          }
+          exit $code

@@ -647,6 +647,74 @@ TEST_METHOD(VerifyCounterIncrementsWhenResultIsUnchanged)
     CoTaskMemFree(result);
 }
 
+// Helper function to verify that counters are placed correctly around expanded file time patterns.
+void VerifyCounterWithFileTimeHelper(PCWSTR replaceTerm, PCWSTR expectedFirst, PCWSTR expectedSecond)
+{
+    CComPtr<IPowerRenameRegEx> renameRegEx;
+    Assert::IsTrue(CPowerRenameRegEx::s_CreateInstance(&renameRegEx) == S_OK);
+    Assert::IsTrue(renameRegEx->PutFlags(EnumerateItems | UseRegularExpressions) == S_OK);
+    Assert::IsTrue(renameRegEx->PutSearchTerm(L"^.*$") == S_OK);
+    Assert::IsTrue(renameRegEx->PutReplaceTerm(replaceTerm) == S_OK);
+    Assert::IsTrue(renameRegEx->PutFileTime(SYSTEMTIME{ 2026, 12, 2, 15, 9, 5, 3, 7 }) == S_OK);
+
+    unsigned long index = 0;
+    for (PCWSTR expected : { expectedFirst, expectedSecond })
+    {
+        PWSTR result = nullptr;
+        Assert::IsTrue(renameRegEx->Replace(L"photo", &result, index) == S_OK);
+        Assert::AreEqual(expected, result);
+        CoTaskMemFree(result);
+    }
+}
+
+TEST_METHOD (VerifyCounterAfterFileTime)
+{
+    VerifyCounterWithFileTimeHelper(L"$YYYY-$MM-$DD_${}", L"2026-12-15_0", L"2026-12-15_1");
+}
+
+TEST_METHOD (VerifyCounterBeforeFileTime)
+{
+    VerifyCounterWithFileTimeHelper(L"${padding=3}_$YYYY-$MM-$DD", L"000_2026-12-15", L"001_2026-12-15");
+}
+
+TEST_METHOD (VerifyMultipleCountersBetweenFileTimes)
+{
+    VerifyCounterWithFileTimeHelper(L"$YYYY_${start=5}_$MM${padding=2}-$DD_${}x", L"2026_5_1200-15_0x", L"2026_6_1201-15_1x");
+}
+
+TEST_METHOD (VerifyCounterAfterLongerMetadataValue)
+{
+    CComPtr<IPowerRenameRegEx> renameRegEx;
+    Assert::IsTrue(CPowerRenameRegEx::s_CreateInstance(&renameRegEx) == S_OK);
+    Assert::IsTrue(renameRegEx->PutFlags(EnumerateItems) == S_OK);
+    Assert::IsTrue(renameRegEx->PutSearchTerm(L"photo") == S_OK);
+    Assert::IsTrue(renameRegEx->PutReplaceTerm(L"$ISO_${padding=3}_end") == S_OK);
+    const PowerRenameLib::MetadataPatternMap patterns{ { L"ISO", L"ISO 12800" } };
+    Assert::IsTrue(renameRegEx->PutMetadataPatterns(patterns) == S_OK);
+
+    PWSTR result = nullptr;
+    unsigned long index = 0;
+    Assert::IsTrue(renameRegEx->Replace(L"photo", &result, index) == S_OK);
+    Assert::AreEqual(L"ISO 12800_000_end", result);
+    CoTaskMemFree(result);
+}
+
+TEST_METHOD (VerifyRandomizerAndCounterWithFileTime)
+{
+    CComPtr<IPowerRenameRegEx> renameRegEx;
+    Assert::IsTrue(CPowerRenameRegEx::s_CreateInstance(&renameRegEx) == S_OK);
+    Assert::IsTrue(renameRegEx->PutFlags(EnumerateItems | RandomizeItems | UseRegularExpressions) == S_OK);
+    Assert::IsTrue(renameRegEx->PutSearchTerm(L"^.*$") == S_OK);
+    Assert::IsTrue(renameRegEx->PutReplaceTerm(L"$YYYY-${rstringdigit=4}-$MM_${padding=2}-$DD") == S_OK);
+    Assert::IsTrue(renameRegEx->PutFileTime(SYSTEMTIME{ 2026, 12, 2, 15, 9, 5, 3, 7 }) == S_OK);
+
+    PWSTR result = nullptr;
+    unsigned long index = 0;
+    Assert::IsTrue(renameRegEx->Replace(L"photo", &result, index) == S_OK);
+    Assert::IsTrue(std::regex_match(result, std::wregex(L"2026-\\d{4}-12_00-15")));
+    CoTaskMemFree(result);
+}
+
 // Helper function to verify normalization behavior.
 void VerifyNormalizationHelper(DWORD flags)
 {
